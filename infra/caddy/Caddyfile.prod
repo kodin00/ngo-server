@@ -1,0 +1,12 @@
+# Production edge. Terminates TLS on :443 and reverse-proxies by hostname.
+# Certificates are obtained automatically via ACME TLS-ALPN-01 on :443, so no
+# port 80 is required. Domains come from API_DOMAIN / LIVEKIT_DOMAIN in the
+# environment. WebSocket upgrades are proxied transparently.
+
+{$API_DOMAIN} {
+	reverse_proxy api:3000
+}
+
+{$LIVEKIT_DOMAIN} {
+	reverse_proxy livekit:7880
+}

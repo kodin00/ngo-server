@@ -1,0 +1,172 @@
+name: lightweight-discord
+
+x-server: &server
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - path: .env
+      required: false
+  environment: &server-environment
+    NODE_ENV: ${NODE_ENV:-development}
+    HOST: 0.0.0.0
+    PORT: 3000
+    DATABASE_URL: postgresql://${POSTGRES_USER:-ngo}:${POSTGRES_PASSWORD:-ngo-dev-password}@postgres:5432/${POSTGRES_DB:-ngo}
+    REDIS_URL: redis://redis:6379
+    JWT_SECRET: ${JWT_SECRET:-development-jwt-secret-change-before-production}
+    ACCESS_TOKEN_TTL: ${ACCESS_TOKEN_TTL:-15m}
+    REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-30}
+    LIVEKIT_URL: ${LIVEKIT_PUBLIC_URL:-ws://localhost:7880}
+    LIVEKIT_PUBLIC_URL: ${LIVEKIT_PUBLIC_URL:-ws://localhost:7880}
+    LIVEKIT_API_URL: http://livekit:7880
+    LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-devkey}
+    LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-secret}
+  networks:
+    - app
+
+services:
+  postgres:
+    image: postgres:17.10-alpine3.23
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ngo}
+      POSTGRES_USER: ${POSTGRES_USER:-ngo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ngo-dev-password}
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-5432}:5432
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - app
+
+  redis:
+    image: redis:7.4.9-alpine3.21
+    restart: unless-stopped
+    command: [redis-server, --save, "", --appendonly, "no"]
+    ports:
+      - 127.0.0.1:${REDIS_PORT:-6379}:6379
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    networks:
+      - app
+
+  migrate:
+    <<: *server
+    command: [npm, run, db:migrate]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  livekit:
+    image: livekit/livekit-server:v1.13.3
+    restart: unless-stopped
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        log_level: info
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          # Docker Desktop's bridge address is not reachable by native macOS
+          # clients. Advertise the published host ports for local development.
+          node_ip: ${LIVEKIT_NODE_IP:-127.0.0.1}
+          use_external_ip: false
+        redis:
+          address: redis:6379
+        keys:
+          ${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-secret}
+        room:
+          max_participants: 25
+        webhook:
+          api_key: ${LIVEKIT_API_KEY:-devkey}
+          urls:
+            - http://api:3000/v1/livekit/webhook
+    ports:
+      - ${LIVEKIT_SIGNAL_PORT:-7880}:7880
+      - ${LIVEKIT_TCP_PORT:-7881}:7881
+      - ${LIVEKIT_UDP_PORT:-7882}:7882/udp
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD-SHELL, "wget -q --spider http://127.0.0.1:7880 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - app
+
+  api:
+    <<: *server
+    command: [npm, run, start]
+    restart: unless-stopped
+    ports:
+      - ${API_PORT:-3000}:3000
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  worker:
+    <<: *server
+    command: [npm, run, worker]
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  caddy:
+    image: livekit/caddyl4:v2.11.3
+    restart: unless-stopped
+    command: [run, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+    ports:
+      - ${CADDY_HTTP_PORT:-8080}:8080
+    volumes:
+      - ./infra/caddy/Caddyfile.dev:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - app
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  app:
+    driver: bridge
